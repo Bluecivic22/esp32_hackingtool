@@ -19,6 +19,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
  */
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "htool_wifi.h"
 #include "esp_err.h"
@@ -171,6 +173,10 @@ typedef struct __attribute__((__packed__)) {
 bool cp_running = false;
 bool target_connected = false;
 
+static bool phone_ui_ready = false;
+static uint32_t phone_ui_uploads = 0;
+static char phone_ui_last_message[96] = "No upload yet";
+
 typedef struct sockaddr_in sockaddr_in_t;
 
 httpd_handle_t server;
@@ -198,6 +204,120 @@ uint32_t htool_wifi_get_pw_cred_len() {
 uint32_t htool_wifi_get_user_cred_len() {
     return cred_user_len;
 }
+
+static esp_err_t phone_ui_root_handler(httpd_req_t *req) {
+    char html[4096];
+    const char *status_text = phone_ui_ready ? "Ready" : "Waiting";
+    const char *status_class = phone_ui_ready ? "" : "off";
+    int written = snprintf(html, sizeof(html),
+        "<!doctype html>"
+        "<html lang=\"en\">"
+        "<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>ESP32 Phone UI</title>"
+        "<style>body{font-family:Arial,sans-serif;background:#07111f;color:#f5f7ff;margin:0;padding:20px;}"
+        "main{max-width:520px;margin:0 auto;background:#11213d;border-radius:18px;padding:20px;box-shadow:0 10px 30px rgba(0,0,0,0.35);}"
+        "h1{margin-top:0;font-size:1.35rem;} .card{background:#1a2f56;padding:14px;border-radius:12px;margin:12px 0;}"
+        ".badge{display:inline-block;padding:8px 12px;border-radius:999px;font-weight:bold;background:#1ecf7a;color:#062118;}"
+        ".badge.off{background:#ffb703;color:#402400;}"
+        "label{display:block;margin-bottom:8px;font-weight:bold;} input,textarea,button{width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #4f6d9d;margin-bottom:10px;}"
+        "button{background:#3ba4ff;color:white;font-weight:bold;border:none;cursor:pointer;} textarea{min-height:100px;} .small{font-size:0.9rem;color:#9fb2d1;}"
+        "</style></head><body><main><h1>ESP32 phone control</h1><div class=\"card\"><p>Status: <span id=\"status\" class=\"badge %s\">%s</span></p><p class=\"small\">Last upload: %s</p><p class=\"small\">Completed uploads: %u</p></div>"
+        "<div class=\"card\"><label for=\"payload\">Payload</label><textarea id=\"payload\" placeholder=\"Type a command or message to upload...\">%s</textarea>"
+        "<button onclick=\"sendUpload()\">Upload to device</button></div>"
+        "<script>"
+        "function setStatus(text, ready){var badge=document.getElementById('status');badge.textContent=text;badge.className='badge'+(ready?'':' off');}"
+        "async function sendUpload(){var payload=document.getElementById('payload').value;setStatus('Uploading...', false);try{const response=await fetch('/api/control?action=upload&message='+encodeURIComponent(payload));const text=await response.text();if(text==='ready'){setStatus('Ready', true);}else{setStatus('Waiting', false);}}catch(err){setStatus('Error', false);}}"
+        "</script></main></body></html>",
+        status_class,
+        status_text,
+        phone_ui_last_message,
+        (unsigned int)phone_ui_uploads,
+        phone_ui_last_message);
+
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, html, written);
+    return ESP_OK;
+}
+
+static void phone_ui_copy_query_value(const char *query, const char *key, char *out, size_t out_len) {
+    char pattern[48];
+    size_t key_len;
+    const char *start;
+    const char *end;
+
+    if (out == NULL || out_len == 0) {
+        return;
+    }
+    out[0] = '\0';
+
+    if (query == NULL || key == NULL) {
+        return;
+    }
+
+    key_len = strlen(key);
+    if (key_len >= sizeof(pattern)) {
+        key_len = sizeof(pattern) - 1;
+    }
+    snprintf(pattern, sizeof(pattern), "%s=", key);
+
+    start = strstr(query, pattern);
+    if (start == NULL) {
+        return;
+    }
+    start += key_len + 1;
+
+    end = strchr(start, '&');
+    if (end == NULL) {
+        end = query + strlen(query);
+    }
+
+    if ((size_t)(end - start) >= out_len) {
+        memcpy(out, start, out_len - 1);
+        out[out_len - 1] = '\0';
+        return;
+    }
+
+    memcpy(out, start, end - start);
+    out[end - start] = '\0';
+}
+
+static esp_err_t phone_ui_control_handler(httpd_req_t *req) {
+    size_t query_len = httpd_req_get_url_query_len(req) + 1;
+    char *query = calloc(1, query_len);
+    char action[24] = "idle";
+    char message[128] = "No payload";
+
+    if (query == NULL) {
+        httpd_resp_send(req, "waiting", 7);
+        return ESP_OK;
+    }
+
+    if (httpd_req_get_url_query_str(req, query, query_len) != ESP_OK) {
+        free(query);
+        httpd_resp_send(req, "waiting", 7);
+        return ESP_OK;
+    }
+
+    phone_ui_copy_query_value(query, "action", action, sizeof(action));
+    phone_ui_copy_query_value(query, "message", message, sizeof(message));
+
+    if (strcmp(action, "upload") == 0) {
+        phone_ui_uploads++;
+        phone_ui_ready = true;
+        snprintf(phone_ui_last_message, sizeof(phone_ui_last_message), "%s", message);
+        ESP_LOGI(TAG, "Phone UI upload received: %s", message);
+        printf("[phone-ui] upload ready: %s\r\n", message);
+        httpd_resp_send(req, "ready", 5);
+    }
+    else {
+        phone_ui_ready = false;
+        snprintf(phone_ui_last_message, sizeof(phone_ui_last_message), "No upload yet");
+        httpd_resp_send(req, "waiting", 7);
+    }
+
+    free(query);
+    return ESP_OK;
+}https://github.com/P0cL4bs/wifipumpkin3/commit/a3a5d5774fb9dcab5cb6f35623d586408a5b215f#diff-06572a96a58dc510037d5efa622f9bec8519bc1beab13c9f251e97e657a9d4edR1-R10:~:text=%2B1,not%20receiving%20notifications
 
 esp_err_t common_get_handler(httpd_req_t *req) {
     uint32_t len = 0;
@@ -415,6 +535,24 @@ esp_err_t common_get_handler(httpd_req_t *req) {
     return 0;
 }
 
+httpd_uri_t phone_ui_root_uri = {
+    .uri       = "/",
+    .method    = HTTP_GET,
+    .handler   = phone_ui_root_handler,
+};
+
+httpd_uri_t phone_ui_ui_uri = {
+    .uri       = "/ui",
+    .method    = HTTP_GET,
+    .handler   = phone_ui_root_handler,
+};
+
+httpd_uri_t phone_ui_control_uri = {
+    .uri       = "/api/control",
+    .method    = HTTP_GET,
+    .handler   = phone_ui_control_handler,
+};
+
 httpd_uri_t embedded_html_uri = {
     .uri       = "/*",
     .method    = HTTP_GET,
@@ -433,6 +571,9 @@ int htool_wifi_start_httpd_server() {
         ESP_LOGE(TAG, "Failed to start HTTPD server");
         goto exit;
     }
+    httpd_register_uri_handler(server, &phone_ui_root_uri);
+    httpd_register_uri_handler(server, &phone_ui_ui_uri);
+    httpd_register_uri_handler(server, &phone_ui_control_uri);
     httpd_register_uri_handler(server, &embedded_html_uri);
     ESP_LOGI(TAG, "HTTPD registered URI handlers");
 
